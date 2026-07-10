@@ -42,7 +42,9 @@ Vul `include/config.h` in (bestaat al met placeholders; zie `config.example.h`):
 - `WIFI_SSID` / `WIFI_PASSWORD`
 - `LATITUDE` / `LONGITUDE` (standaard regio Groningen)
 - `NUM_LEDS` → **het aantal LEDs op jouw strip**
-- `STRIP_BRIGHTNESS` → 0–255 (staat laag op 40 voor veilig testen via USB)
+- `STRIP_BRIGHTNESS_PCT` → helderheid in % (1–100), default 40
+- **Nachtdimmer** (bijv. kinderkamer): `NIGHT_DIM_START_HOUR`/`NIGHT_DIM_END_HOUR`
+  (standaard 19:00–08:00) begrenzen de helderheid tot `NIGHT_DIM_MAX_PCT` % (standaard 15%)
 - eventueel `FADE_DURATION_MIN` (fade-duur), pinnen en `MDNS_HOSTNAME`
 
 `config.h` staat in `.gitignore`, zodat je wachtwoord niet in git belandt.
@@ -71,11 +73,17 @@ Via het dashboard (of rechtstreeks `/set`) stel je in — instellingen worden in
 flash (NVS) bewaard en overleven een herstart/OTA:
 - **Modus** Auto (volgt de zon) of Handmatig (vaste kleur).
 - **Kleur** (in handmatige modus).
-- **Helderheid** (0–255).
+- **Helderheid** in **%** (1–100). 's Nachts loopt de slider maar tot het
+  nachtmaximum.
+- **Nachtdimmer**: van/tot-tijd en max-% instelbaar. Binnen dat venster wordt de
+  helderheid begrensd (ideaal voor bijv. een kinderkamer). De `config.h`-waarden
+  (`NIGHT_DIM_*`) zijn alleen nog de defaults bij een verse start.
 
 ## Webserver-endpoints
 - `/` — het dashboard (ververst elke 3 s, mobile-first).
 - `/data` — JSON met `temp`, `humidity`, `time`, `state`, `dayFactor`, `color`,
-  `brightness`, `mode`, `sunrise`, `sunset` (handig voor eigen integraties/Home Assistant).
-- `/set` — instellen via query, bijv. `/set?mode=manual&color=00FF66&brightness=80`
-  of `/set?mode=auto`.
+  `brightness` (%), `mode`, `nightDim`, `nightStart`, `nightEnd`, `nightMaxPct`,
+  `sunrise`, `sunset` (handig voor eigen integraties/Home Assistant).
+- `/set` — instellen via query, bijv.
+  `/set?mode=manual&color=00FF66&brightness=80` of `/set?mode=auto` of
+  `/set?night_start=19:00&night_end=08:00&night_max=15`.

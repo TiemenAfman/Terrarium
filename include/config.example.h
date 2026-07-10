@@ -24,7 +24,13 @@
 // --- WS2812B LED-strip ------------------------------------------------------
 #define PIN_LED_STRIP    33   // datapin -> DIN van de strip (let op pijlrichting)
 #define NUM_LEDS         30   // AANTAL LEDs op je strip -> pas aan naar jouw strip!
-#define STRIP_BRIGHTNESS 40   // 0-255, laag gehouden zodat testen via USB veilig kan
+#define STRIP_BRIGHTNESS_PCT 40   // helderheid in % (1-100)
+
+// --- Nachtdimmer (bijv. kinderkamer) ----------------------------------------
+// Tussen START en END (lokale tijd) wordt de helderheid begrensd op MAX_PCT%.
+#define NIGHT_DIM_START_HOUR  19   // vanaf 19:00
+#define NIGHT_DIM_END_HOUR     8   // tot 08:00
+#define NIGHT_DIM_MAX_PCT     15   // max helderheid (% van 255) in dit venster
 
 // --- Fade / timing ----------------------------------------------------------
 #define FADE_DURATION_MIN 30         // duur van de zon-fade in MINUTEN (rond op/ondergang)

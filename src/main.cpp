@@ -45,9 +45,33 @@ static WebServer       server(80);
 static Preferences     prefs;
 
 // --- Instelbaar via de webserver (opgeslagen in NVS) ------------------------
-static uint8_t g_brightness  = STRIP_BRIGHTNESS;  // 0-255
+static uint8_t g_bright_pct  = STRIP_BRIGHTNESS_PCT;  // helderheid in % (1-100)
 static bool    g_manual      = false;             // false = auto (zon), true = handmatig
 static CRGB    g_manualColor = CRGB(255, 255, 255);
+
+// Nachtdimmer (instelbaar via de webserver), tijden in minuten sinds middernacht
+static int     g_night_start_min = NIGHT_DIM_START_HOUR * 60;
+static int     g_night_end_min   = NIGHT_DIM_END_HOUR * 60;
+static uint8_t g_night_max_pct   = NIGHT_DIM_MAX_PCT;
+
+// Procent (1-100) -> LEDC duty (0-255)
+static uint8_t pct255(uint8_t p) { return (uint8_t)((uint16_t)p * 255 / 100); }
+
+// "HH:MM" <-> minuten sinds middernacht
+static int  parseHHMM(const String& s) {
+  int h = 0, m = 0;
+  if (sscanf(s.c_str(), "%d:%d", &h, &m) >= 1) {
+    h = constrain(h, 0, 23);
+    m = constrain(m, 0, 59);
+    return h * 60 + m;
+  }
+  return 0;
+}
+static String fmtHHMM(int mins) {
+  char b[6];
+  snprintf(b, sizeof(b), "%02d:%02d", mins / 60, mins % 60);
+  return String(b);
+}
 
 // --- Toestand ---------------------------------------------------------------
 static time_t   sunriseUtc  = 0;
@@ -207,10 +231,15 @@ static const char* stateLabel(float f) {
 // =============================================================================
 static void loadSettings() {
   prefs.begin("terra", true);
-  g_brightness = prefs.getUChar("bri", STRIP_BRIGHTNESS);
+  g_bright_pct = prefs.getUChar("bripct", STRIP_BRIGHTNESS_PCT);  // nieuwe key: % i.p.v. oude 0-255
   g_manual     = prefs.getBool("man", false);
   uint32_t col = prefs.getUInt("col", 0xFFFFFF);
+  g_night_start_min = prefs.getInt("nstartm", NIGHT_DIM_START_HOUR * 60);
+  g_night_end_min   = prefs.getInt("nendm", NIGHT_DIM_END_HOUR * 60);
+  g_night_max_pct   = prefs.getUChar("nmax", NIGHT_DIM_MAX_PCT);
   prefs.end();
+  g_bright_pct   = constrain(g_bright_pct, 1, 100);
+  g_night_max_pct = constrain(g_night_max_pct, 1, 100);
   g_manualColor = CRGB((col >> 16) & 0xFF, (col >> 8) & 0xFF, col & 0xFF);
 }
 
@@ -218,10 +247,33 @@ static void saveSettings() {
   uint32_t col = ((uint32_t)g_manualColor.r << 16) |
                  ((uint32_t)g_manualColor.g << 8) | g_manualColor.b;
   prefs.begin("terra", false);
-  prefs.putUChar("bri", g_brightness);
+  prefs.putUChar("bripct", g_bright_pct);
   prefs.putBool("man", g_manual);
   prefs.putUInt("col", col);
+  prefs.putInt("nstartm", g_night_start_min);
+  prefs.putInt("nendm", g_night_end_min);
+  prefs.putUChar("nmax", g_night_max_pct);
   prefs.end();
+}
+
+// =============================================================================
+//  Nachtdimmer: begrens 's nachts (bijv. kinderkamer) de helderheid
+// =============================================================================
+static bool nightDimActive() {
+  struct tm lt;
+  if (!getLocalTime(&lt, 50)) return false;   // zonder tijd niet dimmen (NTP synct snel)
+  int cur = lt.tm_hour * 60 + lt.tm_min;
+  int s = g_night_start_min, e = g_night_end_min;
+  if (s == e) return false;
+  if (s < e) return (cur >= s && cur < e);
+  return (cur >= s || cur < e);               // venster over middernacht (bijv. 19:00..08:00)
+}
+
+// Effectieve helderheid (0-255 voor de LEDs): ingesteld %, 's nachts begrensd.
+static uint8_t effectiveBrightness() {
+  uint8_t pct = g_bright_pct;
+  if (nightDimActive() && pct > g_night_max_pct) pct = g_night_max_pct;
+  return pct255(pct);
 }
 
 // =============================================================================
@@ -235,7 +287,7 @@ static void updateStrip() {
   } else {
     curColor = blend(COLOR_NIGHT, COLOR_DAY, (uint8_t)lroundf(curFactor * 255.0f));
   }
-  FastLED.setBrightness(g_brightness);
+  FastLED.setBrightness(effectiveBrightness());
   fill_solid(leds, NUM_LEDS, curColor);
   FastLED.show();
 }
@@ -304,10 +356,12 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(
   .ctrl .r { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 0; }
   .ctrl .r + .r { border-top:1px solid #1e2c26; }
   .ctrl label { color:#9fc4b6; font-size:.9rem; }
-  .ctrl select { background:#0e1613; color:#e7f0ec; border:1px solid #2a3d34; border-radius:8px; padding:8px 10px; font-size:1rem; }
+  .ctrl select, .ctrl input[type=time] { background:#0e1613; color:#e7f0ec; border:1px solid #2a3d34; border-radius:8px; padding:8px 10px; font-size:1rem; }
+  .ctrl .head { color:#7fa596; font-size:.72rem; text-transform:uppercase; letter-spacing:.07em; padding:10px 0 2px; }
   .ctrl input[type=range] { flex:1; max-width:60%; height:32px; accent-color:#6FCF97; }
   .ctrl input[type=color] { width:52px; height:34px; padding:0; border:1px solid #2a3d34; border-radius:8px; background:#0e1613; }
   .ctrl .r.disabled { opacity:.35; }
+  .hint { color:#FFB020; font-size:.78rem; text-align:center; margin-top:10px; min-height:1em; }
 </style>
 </head>
 <body>
@@ -354,15 +408,24 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(
       </div>
       <div class="r">
         <label for="bri">Helderheid <span id="briVal"></span></label>
-        <input type="range" id="bri" min="0" max="255" value="40">
+        <input type="range" id="bri" min="1" max="100" value="40">
       </div>
+      <div class="hint" id="nightHint"></div>
+    </div>
+
+    <div class="ctrl">
+      <div class="head">Nachtdimmer</div>
+      <div class="r"><label for="nstart">Dimmen van</label><input type="time" id="nstart"></div>
+      <div class="r"><label for="nend">Dimmen tot</label><input type="time" id="nend"></div>
+      <div class="r"><label for="nmax">Max 's nachts <span id="nmaxVal"></span></label>
+        <input type="range" id="nmax" min="1" max="100"></div>
     </div>
 
     <div class="foot" id="foot">verbinden…</div>
   </div>
 
 <script>
-var inited = false, briTimer = null;
+var inited = false, briTimer = null, nmaxTimer = null;
 function $(id){ return document.getElementById(id); }
 
 function applyMode(mode){
@@ -392,13 +455,24 @@ async function tick() {
     dot.style.background = d.color;
     dot.style.boxShadow = '0 0 26px ' + d.color;
 
+    $('nightHint').textContent = d.nightDim ? ('🌙 nachtdimmer actief · max ' + d.nightMaxPct + '%') : '';
+
+    // Slider begrenzen: overdag 1-100%, 's nachts 1-nightMaxPct%
+    const bri = $('bri');
+    const maxPct = d.nightDim ? d.nightMaxPct : 100;
+    bri.max = maxPct;
     if (!inited) {
       inited = true;
       $('mode').value = d.mode; applyMode(d.mode);
       $('colorPick').value = d.color;
-      $('bri').value = d.brightness;
-      $('briVal').textContent = d.brightness;
+      bri.value = Math.min(d.brightness, maxPct);
+      $('nstart').value = d.nightStart;
+      $('nend').value = d.nightEnd;
+      $('nmax').value = d.nightMaxPct;
+      $('nmaxVal').textContent = d.nightMaxPct + '%';
     }
+    if (parseInt(bri.value) > maxPct) bri.value = maxPct;
+    $('briVal').textContent = bri.value + '%';
     $('foot').textContent = 'live · ververst elke 3s';
   } catch (e) {
     $('foot').textContent = 'geen verbinding…';
@@ -411,9 +485,16 @@ $('colorPick').addEventListener('input', function(e){
   send('mode=manual&color=' + e.target.value.substring(1));
 });
 $('bri').addEventListener('input', function(e){
-  $('briVal').textContent = e.target.value;
+  $('briVal').textContent = e.target.value + '%';
   clearTimeout(briTimer);
   briTimer = setTimeout(function(){ send('brightness=' + e.target.value); }, 120);
+});
+$('nstart').addEventListener('change', function(e){ send('night_start=' + encodeURIComponent(e.target.value)); });
+$('nend').addEventListener('change', function(e){ send('night_end=' + encodeURIComponent(e.target.value)); });
+$('nmax').addEventListener('input', function(e){
+  $('nmaxVal').textContent = e.target.value + '%';
+  clearTimeout(nmaxTimer);
+  nmaxTimer = setTimeout(function(){ send('night_max=' + e.target.value); }, 120);
 });
 
 tick();
@@ -449,8 +530,12 @@ static String buildDataJson() {
   json += "\"state\":\"";    json += stateLabel(curFactor); json += "\",";
   json += "\"dayFactor\":";  json += String(curFactor, 3);  json += ",";
   json += "\"color\":\"";    json += color;      json += "\",";
-  json += "\"brightness\":"; json += String(g_brightness); json += ",";
+  json += "\"brightness\":"; json += String(g_bright_pct); json += ",";
   json += "\"mode\":\"";     json += (g_manual ? "manual" : "auto"); json += "\",";
+  json += "\"nightDim\":";   json += (nightDimActive() ? "true" : "false"); json += ",";
+  json += "\"nightStart\":\""; json += fmtHHMM(g_night_start_min); json += "\",";
+  json += "\"nightEnd\":\"";   json += fmtHHMM(g_night_end_min);   json += "\",";
+  json += "\"nightMaxPct\":"; json += String(g_night_max_pct); json += ",";
   json += "\"sunrise\":\"";  json += sunriseStr; json += "\",";
   json += "\"sunset\":\"";   json += sunsetStr;  json += "\"}";
   return json;
@@ -466,8 +551,8 @@ static void handleSet() {
   bool changed = false;
 
   if (server.hasArg("brightness")) {
-    int b = server.arg("brightness").toInt();
-    g_brightness = (uint8_t)constrain(b, 0, 255);
+    int b = server.arg("brightness").toInt();   // waarde in % (1-100)
+    g_bright_pct = (uint8_t)constrain(b, 1, 100);
     changed = true;
   }
   if (server.hasArg("mode")) {
@@ -479,6 +564,18 @@ static void handleSet() {
     if (c.startsWith("#")) c = c.substring(1);
     long v = strtol(c.c_str(), NULL, 16);
     g_manualColor = CRGB((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+    changed = true;
+  }
+  if (server.hasArg("night_start")) {
+    g_night_start_min = parseHHMM(server.arg("night_start"));
+    changed = true;
+  }
+  if (server.hasArg("night_end")) {
+    g_night_end_min = parseHHMM(server.arg("night_end"));
+    changed = true;
+  }
+  if (server.hasArg("night_max")) {
+    g_night_max_pct = (uint8_t)constrain(server.arg("night_max").toInt(), 1, 100);
     changed = true;
   }
 
@@ -577,7 +674,7 @@ void setup() {
   // LED-strip
   loadSettings();
   FastLED.addLeds<WS2812B, PIN_LED_STRIP, GRB>(leds, NUM_LEDS);
-  FastLED.setBrightness(g_brightness);
+  FastLED.setBrightness(effectiveBrightness());
   fill_solid(leds, NUM_LEDS, COLOR_NIGHT);
   FastLED.show();
 
