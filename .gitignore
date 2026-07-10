@@ -1,0 +1,17 @@
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# IDE / editor
+.vscode/
+.vs/
+.claude/settings.local.json
+
+# Persoonlijke configuratie met WiFi-wachtwoord + API-keys (gebruik config.example.h als sjabloon)
+include/config.h
+
+# Pixlet render-previews / cache
+matrix-app/.starcache/
+matrix-app/*.png
+matrix-app/*.webp
