@@ -26,6 +26,8 @@
 #include <Adafruit_SHT31.h>
 #include <FastLED.h>
 #include <time.h>
+#include <sys/time.h>
+#include "esp_sntp.h"
 
 #include "config.h"
 
@@ -89,6 +91,8 @@ static float    curFactor = 0.0f;    // 0 = nacht, 1 = dag
 static CRGB     curColor  = COLOR_NIGHT;
 static uint32_t lastStripMs = 0;
 
+static volatile bool g_ntpSynced = false;   // true zodra NTP minstens 1x gesynct heeft
+
 // =============================================================================
 //  Tijd-helpers
 // =============================================================================
@@ -131,22 +135,56 @@ static void connectWifi() {
   }
 }
 
+// Een epoch >= dit is "realistisch" (na nov 2023); lager = klok nog niet gezet.
+static const time_t EPOCH_SANE = 1700000000;
+
+// Wordt door de SNTP-taak aangeroepen zodra NTP de tijd (bij)werkt.
+static void onTimeSync(struct timeval* /*tv*/) {
+  g_ntpSynced = true;
+}
+
+// Bewaar de huidige tijd in flash, zodat we na een herstart verder kunnen tellen.
+static void saveEpoch() {
+  time_t t = time(nullptr);
+  if (t < EPOCH_SANE) return;
+  prefs.begin("terra", false);
+  prefs.putUInt("epoch", (uint32_t)t);
+  prefs.end();
+}
+
+// Zet de klok bij het opstarten alvast op de laatst bekende tijd uit flash,
+// zodat de tijd meteen loopt (schatting) ook als NTP (nog) niet werkt.
+static void seedClockFromNvs() {
+  if (time(nullptr) >= EPOCH_SANE) return;   // klok al gezet
+  prefs.begin("terra", true);
+  uint32_t saved = prefs.getUInt("epoch", 0);
+  prefs.end();
+  if (saved >= (uint32_t)EPOCH_SANE) {
+    struct timeval tv = { (time_t)saved, 0 };
+    settimeofday(&tv, nullptr);
+    Serial.printf("[TIJD] Klok geschat uit flash (epoch %u) tot NTP corrigeert.\n", saved);
+  }
+}
+
 static void syncTime() {
-  configTzTime(TZ_NL, NTP_HOST);
+  sntp_set_time_sync_notification_cb(onTimeSync);
+  configTzTime(TZ_NL, NTP_HOST);   // start NTP op de achtergrond + zet tijdzone
+  seedClockFromNvs();              // laat de klok meteen lopen (fallback)
+
   Serial.print("[NTP] Tijd synchroniseren ");
-  struct tm tm_now;
   uint32_t start = millis();
-  while (millis() - start < 15000) {
-    if (getLocalTime(&tm_now, 200) && tm_now.tm_year + 1900 > 2023) {
-      char buf[32];
-      strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_now);
-      Serial.printf("\n[NTP] Lokale tijd: %s\n", buf);
-      return;
-    }
+  while (!g_ntpSynced && millis() - start < 10000) {
     Serial.print('.');
     delay(300);
   }
-  Serial.println("\n[NTP] Tijdsync (nog) niet gelukt (loopt op achtergrond door).");
+  struct tm lt;
+  if (getLocalTime(&lt, 200)) {
+    char buf[32];
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &lt);
+    Serial.printf("\n[TIJD] %s (%s)\n", buf, g_ntpSynced ? "NTP" : "schatting uit flash");
+  } else {
+    Serial.println("\n[TIJD] Nog geen tijd; NTP blijft op de achtergrond proberen.");
+  }
 }
 
 // =============================================================================
@@ -473,7 +511,7 @@ async function tick() {
     }
     if (parseInt(bri.value) > maxPct) bri.value = maxPct;
     $('briVal').textContent = bri.value + '%';
-    $('foot').textContent = 'live · ververst elke 3s';
+    $('foot').textContent = (d.timeSynced ? 'live' : 'klok geschat (geen NTP)') + ' · ververst elke 3s';
   } catch (e) {
     $('foot').textContent = 'geen verbinding…';
   }
@@ -527,6 +565,7 @@ static String buildDataJson() {
   json += "\"temp\":";     json += (sensorOk && !isnan(curTemp)) ? String(curTemp, 2) : String("null"); json += ",";
   json += "\"humidity\":"; json += (sensorOk && !isnan(curHum))  ? String(curHum, 2)  : String("null"); json += ",";
   json += "\"time\":\"";     json += timeStr;    json += "\",";
+  json += "\"timeSynced\":"; json += (g_ntpSynced ? "true" : "false"); json += ",";
   json += "\"state\":\"";    json += stateLabel(curFactor); json += "\",";
   json += "\"dayFactor\":";  json += String(curFactor, 3);  json += ",";
   json += "\"color\":\"";    json += color;      json += "\",";
@@ -609,22 +648,32 @@ static void pushToAdafruitIO() {
   String url = "https://io.adafruit.com/api/v2/" + String(AIO_USERNAME) +
                "/feeds/" + String(AIO_FEED) + "/data";
 
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  http.setConnectTimeout(8000);
-  http.setTimeout(8000);
-  if (!http.begin(client, url)) return;
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-AIO-Key", AIO_KEY);
+  int code = 0;
+  // De TLS-verbinding naar Adafruit faalt af en toe (-1). Daarom tot 4 pogingen,
+  // met telkens een frisse TLS-client (robuuster dan hergebruik na een misser).
+  for (int attempt = 0; attempt < 4; attempt++) {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setConnectTimeout(8000);
+    http.setTimeout(8000);
+    if (http.begin(client, url)) {
+      http.addHeader("Content-Type", "application/json");
+      http.addHeader("X-AIO-Key", AIO_KEY);
+      code = http.POST(body);
+      http.end();
+    } else {
+      code = -100;
+    }
+    if (code == 200 || code == 201) break;
+    delay(400);   // even wachten voor een nieuwe TLS-poging
+  }
 
-  int code = http.POST(body);
   if (code == 200 || code == 201) {
     Serial.println("[AIO] Data gepusht naar de cloud.");
   } else {
-    Serial.printf("[AIO] Push mislukt: HTTP %d\n", code);
+    Serial.printf("[AIO] Push mislukt na retries: HTTP %d\n", code);
   }
-  http.end();
 }
 
 static void startWebserver() {
@@ -734,6 +783,15 @@ void loop() {
     firstPush = false;
     lastPushMs = millis();
     pushToAdafruitIO();
+  }
+
+  // Tijd bewaren voor de klok-fallback: meteen bij de 1e NTP-sync, daarna elke 10 min
+  static uint32_t lastEpochSaveMs = 0;
+  static bool epochSavedAfterSync = false;
+  if ((g_ntpSynced && !epochSavedAfterSync) || (millis() - lastEpochSaveMs >= 600000UL)) {
+    if (g_ntpSynced) epochSavedAfterSync = true;
+    lastEpochSaveMs = millis();
+    saveEpoch();
   }
 
   // Statuslog elke 15 s
